@@ -14,26 +14,21 @@ class CallSession:
 
     Coordinates AudioAdapter and AI client for a single call.
     """
-
     def __init__(
         self,
         audio_adapter: AudioAdapter,
-        ai_client: any
+        ai_client: any,
+        sip_call: any = None  # ADD THIS PARAMETER
     ) -> None:
-        """Initialize call session.
-
-        Args:
-            audio_adapter: AudioAdapter instance
-            ai_client: AI duplex client
-        """
+        """Initialize call session."""
         self._media = audio_adapter
         self._ai = ai_client
+        self._sip_call = sip_call  # ADD THIS LINE
 
         self._running = False
         self._task_group_task: Optional[asyncio.Task[None]] = None
 
         self._logger = structlog.get_logger(__name__)
-
     async def start(self) -> None:
         """Start the call session using asyncio.TaskGroup.
 
@@ -191,13 +186,35 @@ class CallSession:
                 if not self._running:
                     break
 
-                # Direct passthrough to downlink stream
+                # Intercept the transfer command emitted by the AI client
+                # Intercept the transfer command emitted by the AI client
+                if isinstance(chunk, dict) and chunk.get("action") == "transfer":
+                    target_ext = chunk["extension"]
+
+                    if self._sip_call:
+                        from app.config import config
+                        # 🛡️ 1. الاعتماد على الإعدادات أولاً (لدعم الـ SBC/Proxy) مع استخدام الـ remote_addr كبديل احتياطي ذكي
+                        pbx_ip = config.sip.registrar_ip or self._sip_call.invite.remote_addr[0]
+                        self._logger.info(f"Executing SIP REFER transfer to extension {target_ext} at {pbx_ip}")
+                        await self._sip_call.transfer(target_extension=target_ext, pbx_ip=pbx_ip)
+                    else:
+                        self._logger.error("Cannot transfer: SIP call reference missing in CallSession")
+                    
+                    # 🛡️ 2. تشغيل مهمة الإغلاق في الخلفية مع مراقبة الأخطاء (Monitored Task)
+                    stop_task = asyncio.create_task(self.stop())
+                    stop_task.add_done_callback(
+                        lambda t: self._logger.error(f"Error during async stop: {t.exception()}") if t.exception() else None
+                    )
+                    break
+    
+                # ---------------------------------------------------------
+
+                # Direct passthrough to downlink stream (Keep this original line)
                 await self._media.feed_ai_audio(chunk)
 
                 chunks_received += 1
                 if chunks_received % AudioConstants.LOG_INTERVAL_FRAMES == 0:
                     self._logger.info("📢 Received chunks from AI", count=chunks_received)
-
         except asyncio.CancelledError:
             self._logger.info(f"AI receive task cancelled after {chunks_received} chunks")
             raise  # Propagate cancellation
@@ -205,7 +222,6 @@ class CallSession:
             self._logger.error(f"AI receive fatal error: {e}", exc_info=True)
         finally:
             self._logger.info(f"🛑 AI receive task STOPPED (received {chunks_received} chunks)")
-
     async def _health_safe(self) -> None:
         """Safe health monitoring with proper exception handling."""
         reconnect_attempts = 0

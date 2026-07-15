@@ -93,9 +93,9 @@ uv.lock
 *.raw
 
 # Logs
-*.log
 logs/
-
+*.log
+app/bridge/log.txt
 # Temporary files
 tmp/
 temp/

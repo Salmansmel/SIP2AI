@@ -20,7 +20,7 @@ import json
 import os
 import time
 from typing import AsyncIterator, Dict, Optional
-
+from app.config import config
 import structlog
 import websockets
 from websockets.client import WebSocketClientProtocol
@@ -44,7 +44,7 @@ class GeminiLiveClient(AiDuplexBase):
         self,
         api_key: Optional[str] = None,
         model: str = "gemini-3.1-flash-live-preview",
-        voice: str = "Puck",
+        voice: str = "Gacrux",  # Options: Puck, Charon, Kore, Fenrir, Aoede
         instructions: str = "You are a helpful assistant.",
         greeting: Optional[str] = None
     ) -> None:
@@ -297,20 +297,39 @@ class GeminiLiveClient(AiDuplexBase):
                         "text": self._instructions
                     }]
                 },
+                "tools": [
+                    {
+                        "functionDeclarations": [
+                            {
+                                "name": "transfer_call",
+                                "description": "Transfer the caller to a specific department or extension.",
+                                "parameters": {
+                                    "type": "OBJECT",
+                                    "properties": {
+                                        "extension": {
+                                            "type": "STRING",
+                                            "description": "The extension number to transfer to, e.g., '101' or '128'"
+                                        }
+                                    },
+                                    "required": ["extension"]
+                                }
+                            }
+                        ]
+                    }
+                ],
                 "inputAudioTranscription": {},
                 "outputAudioTranscription": {}
             }
         }
-
+        
         self._logger.info(
             "Sending Gemini setup",
             model=self._model,
             voice=self._voice,
             instructions_length=len(self._instructions)
         )
-
+        
         await self._ws.send(json.dumps(setup_message))
-
     async def _send_greeting(self) -> None:
         """Send greeting message to trigger initial response."""
         if not self._ws or not self._greeting:
@@ -341,7 +360,7 @@ class GeminiLiveClient(AiDuplexBase):
             try:
                 message = await self._ws.recv()
                 data = json.loads(message)
-
+                
                 await self._process_message(data)
 
             except websockets.exceptions.ConnectionClosed:
@@ -431,7 +450,11 @@ class GeminiLiveClient(AiDuplexBase):
             if server_content.get("turnComplete"):
                 # Log accumulated user transcription
                 if self._user_transcript_buffer.strip():
-                    self._logger.info(f"User: {self._user_transcript_buffer.strip()}")
+                    # 🛡️ حماية الخصوصية: كلام المتصل لا يُسجل إلا بإذن صريح
+                    if config.system.log_transcripts:
+                        self._logger.info(f"User: {self._user_transcript_buffer.strip()}")
+                    else:
+                        self._logger.debug("User spoke (transcript hidden for privacy)")
                     await self._event_queue.put(
                         AiEvent(
                             type=AiEventType.TRANSCRIPT_FINAL,
@@ -441,18 +464,27 @@ class GeminiLiveClient(AiDuplexBase):
                     )
                     self._user_transcript_buffer = ""
 
-                # Log accumulated AI transcription
-                if self._ai_transcript_buffer.strip():
+               # Log accumulated AI transcription
+            if self._ai_transcript_buffer.strip():
+                # 🛡️ حماية الخصوصية: لا نطبع النص إلا إذا كان مسموحاً في الإعدادات
+                if config.system.log_transcripts:
                     self._logger.info(f"AI: {self._ai_transcript_buffer.strip()}")
-                    self._ai_transcript_buffer = ""
+                else:
+                    self._logger.debug("AI responded with audio (transcript hidden for privacy)")
+                
+                self._ai_transcript_buffer = ""
 
-                self._logger.debug("Model turn complete")
+            self._logger.debug("Model turn complete")
 
             # Check for interrupted - log what we have so far
             if server_content.get("interrupted"):
                 if self._ai_transcript_buffer.strip():
-                    self._logger.info(f"AI (interrupted): {self._ai_transcript_buffer.strip()}")
+                    if config.system.log_transcripts:
+                        self._logger.info(f"AI (interrupted): {self._ai_transcript_buffer.strip()}")
+                    else:
+                        self._logger.debug("AI interrupted (transcript hidden for privacy)")
                     self._ai_transcript_buffer = ""
+                
                 self._logger.info("Model response interrupted (barge-in)")
 
             return
@@ -460,6 +492,27 @@ class GeminiLiveClient(AiDuplexBase):
         # Check for tool calls
         if "toolCall" in data:
             self._logger.info("Tool call received", data=data["toolCall"])
+            tool_call = data["toolCall"]
+            function_calls = tool_call.get("functionCalls", [])
+            
+            for call in function_calls:
+                if call.get("name") == "transfer_call":
+                    args = call.get("args", {})
+                    target_extension = args.get("extension")
+                    
+                    self._logger.info(f"AI requested call transfer to extension: {target_extension}")
+                    
+                    # Package the command into a structure the bridge consumer can intercept
+                    transfer_command = {
+                        "action": "transfer",
+                        "extension": str(target_extension)
+                    }
+                    
+                    # Push it cleanly into the audio queue
+                    try:
+                        self._audio_queue.put_nowait(transfer_command)
+                    except asyncio.QueueFull:
+                        self._logger.error("Audio queue full, dropping transfer command")
             return
 
         # Check for go away (disconnection notice)

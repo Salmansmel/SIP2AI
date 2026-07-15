@@ -67,6 +67,9 @@ class AsyncCall:
 
         self._running = False
         self._session_task: Optional[asyncio.Task] = None
+        # أضف هذين السطرين لمنع الـ AttributeError
+        self.cseq = 100  # بداية رقم تسلسلي للطلبات الصادرة مثل REFER
+        self.logger = logger.bind(call_id=self.call_id) if hasattr(self, 'call_id') else logger
 
     async def setup(
         self,
@@ -299,3 +302,111 @@ class AsyncCall:
             await self.call_session.stop()
 
         logger.info("Call stopped", call_id=self.call_id)
+
+    async def transfer(self, target_extension: str, pbx_ip: str):
+        """Phase 1: Standard Blind Transfer (Triggers the 407 Challenge)."""
+        import uuid
+        self.last_refer_target = target_extension
+        self.pbx_ip = pbx_ip
+        
+        # Generate a truly unique branch for Phase 1
+        self.phase1_branch = f"z9hG4bK-{uuid.uuid4().hex[:16]}"
+        
+        # Safely extract the remote tag if the dialog object has it
+        remote_tag_part = f";tag={self.dialog.remote_tag}" if hasattr(self.dialog, "remote_tag") and self.dialog.remote_tag else ""
+        
+        refer_packet = (
+            f"REFER sip:{self.dialog.remote_uri} SIP/2.0\r\n"
+            f"Via: SIP/2.0/UDP {self.local_ip}:{self.sip.port};branch={self.phase1_branch}\r\n"
+            f"Max-Forwards: 70\r\n"
+            f"From: <sip:555@{pbx_ip}>;tag={self.dialog.local_tag}\r\n"
+            f"To: <sip:{self.dialog.remote_uri}>{remote_tag_part}\r\n"
+            f"Call-ID: {self.call_id}\r\n"
+            f"CSeq: 102 REFER\r\n"
+            f"Contact: <sip:555@{self.local_ip}:{self.sip.port}>\r\n"
+            f"Refer-To: <sip:{target_extension}@{pbx_ip}>\r\n"
+            f"Referred-By: <sip:555@{pbx_ip}>\r\n"
+            f"Content-Length: 0\r\n\r\n"
+        )
+        await self.sip.send_message(refer_packet.encode('utf-8'), self.invite.remote_addr)
+
+    async def handle_refer_auth(self, response_msg):
+        """Phase 2 of Transfer: Respond to 407 Proxy Authentication Required."""
+        from app.config import config
+        import hashlib, re, uuid
+        import structlog
+
+        # 1. الحماية من الانهيار (Fail-safe Fallbacks)
+        if not hasattr(self, 'logger'):
+            self.logger = structlog.get_logger().bind(call_id=getattr(self, 'call_id', 'unknown'))
+        
+        if not hasattr(self, 'cseq'):
+            self.cseq = 100  # قيمة افتراضية إذا لم يتم تعريفها مسبقاً
+
+        # 2. استخراج بيانات التحدي
+        auth_header = response_msg.headers.get("Proxy-Authenticate", "")
+        if not auth_header:
+            self.logger.error("No Proxy-Authenticate header found in 407 response")
+            return
+
+        realm_match = re.search(r'realm="([^"]+)"', str(auth_header))
+        nonce_match = re.search(r'nonce="([^"]+)"', str(auth_header))
+
+        if not realm_match or not nonce_match:
+            self.logger.error("Failed to parse realm or nonce from challenge")
+            return
+
+        realm = realm_match.group(1)
+        nonce = nonce_match.group(1)
+
+        # 3. تنظيف العناوين (Critical for 3CX 481 Fix)
+        # سحب العناوين الدقيقة للمكالمة الأصلية لتتطابق مع الـ Dialog
+        remote_uri_raw = str(getattr(self.dialog, 'remote_uri', ''))
+        local_uri_raw = str(getattr(self.dialog, 'local_uri', f"sip:{config.sip.user}@{config.sip.domain}"))
+        
+        # إزالة الأقواس <> لتجنب العناوين المشوهة
+        clean_remote_uri = re.sub(r'[<>]', '', remote_uri_raw)
+        if not clean_remote_uri.startswith("sip:"):
+            clean_remote_uri = f"sip:{clean_remote_uri}"
+
+        clean_local_uri = re.sub(r'[<>]', '', local_uri_raw)
+        if not clean_local_uri.startswith("sip:"):
+            clean_local_uri = f"sip:{clean_local_uri}"
+
+        # 4. حساب التشفير
+        username = config.sip.auth_id or config.sip.user
+        password = config.sip.password
+
+        ha1 = hashlib.md5(f"{username}:{realm}:{password}".encode('utf-8')).hexdigest()
+        ha2 = hashlib.md5(f"REFER:{clean_remote_uri}".encode('utf-8')).hexdigest()
+        response_hash = hashlib.md5(f"{ha1}:{nonce}:{ha2}".encode('utf-8')).hexdigest()
+
+        # 5. زيادة CSeq بأمان
+        self.cseq += 1
+
+        # 6. بناء الحزمة المطابقة لمعايير 3CX
+        remote_tag_part = f";tag={self.dialog.remote_tag}" if getattr(self.dialog, "remote_tag", None) else ""
+        target_extension = getattr(self, 'last_refer_target', '')
+        pbx_ip = getattr(self, 'pbx_ip', config.sip.registrar_ip or config.sip.domain)
+
+        auth_val = f'Digest username="{username}", realm="{realm}", nonce="{nonce}", uri="{clean_remote_uri}", response="{response_hash}", algorithm=MD5'
+
+        refer_packet = (
+            f"REFER {clean_remote_uri} SIP/2.0\r\n"
+            f"Via: SIP/2.0/UDP {self.local_ip}:{self.sip.port};branch=z9hG4bK-{uuid.uuid4().hex[:8]}\r\n"
+            f"Max-Forwards: 70\r\n"
+            f"From: <{clean_local_uri}>;tag={self.dialog.local_tag}\r\n"
+            f"To: <{clean_remote_uri}>{remote_tag_part}\r\n"
+            f"Call-ID: {self.call_id}\r\n"
+            f"CSeq: {self.cseq} REFER\r\n"
+            f"Contact: <sip:{config.sip.user}@{self.local_ip}:{self.sip.port}>\r\n"
+            f"Proxy-Authorization: {auth_val}\r\n"
+            f"Refer-To: <sip:{target_extension}@{pbx_ip}>\r\n"
+            f"Referred-By: <{clean_local_uri}>\r\n"
+            f"Content-Length: 0\r\n\r\n"
+        )
+
+        # 7. الإرسال
+        await self.sip.send_message(refer_packet.encode('utf-8'), self.invite.remote_addr)
+        self.logger.info(f"Authenticated REFER sent (CSeq: {self.cseq}), waiting for 202 Accepted", 
+                         target=target_extension, auth="MD5")

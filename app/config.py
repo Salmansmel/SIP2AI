@@ -133,28 +133,36 @@ class AIConfig:
 
 @dataclass(frozen=True)
 class SIPConfig:
-    """SIP/PJSUA2 configuration for userless account (receive-only mode).
-
-    Note: This configuration is for receiving incoming SIP INVITE requests only.
-    No registration to SIP server required.
-    Typically used in internal network, TLS not required.
-    """
-
-    domain: str = "localhost"  # SIP domain/IP for URI (useful for multi-IP servers)
+    """SIP/PJSUA2 configuration."""
+    domain: str = "localhost"
     transport_type: Literal["udp", "tcp"] = "udp"
     port: int = 5060
-
+    
+    # 🛡️ الحماية وتحديد الهوية (Phase 1 Additions)
+    local_ip: str = ""  # يحل محل الفحص الصلب بـ 8.8.8.8
+    trusted_peers: list[str] = None  # قائمة العناوين المسموح لها بالاتصال (مثل 3CX IP)
+    
+    # 🔐 إعدادات التسجيل (Phase 1 Additions)
+    register_enabled: bool = False
+    registrar: str = ""       # FQDN used in SIP URIs / realm (e.g. alhakbaniit.3cx.ae)
+    registrar_ip: str = ""    # actual IP:5060 to send REGISTER to (e.g. 172.16.240.253)
+    user: str = ""
+    auth_id: str = ""
+    password: str = ""
 
 @dataclass(frozen=True)
 class SystemConfig:
     """System-wide configuration."""
-
     log_level: str = "INFO"
     log_format: Literal["json", "text"] = "json"
     health_check_interval_sec: int = 30
     reconnect_delay_sec: int = 5
     max_reconnect_attempts: int = 3
-    ai_connection_timeout_sec: int = 10  # Timeout for AI WebSocket connection
+    ai_connection_timeout_sec: int = 10
+    
+    # ⚙️ ضوابط الموارد والخصوصية (Phase 1 Additions)
+    max_concurrent_calls: int = 50  # لمنع هجمات حجب الخدمة
+    log_transcripts: bool = False   # لإخفاء نصوص العملاء من السجلات
 
 
 class Config:
@@ -178,6 +186,33 @@ class Config:
             raise ValueError(
                 f"SPEAK_PROVIDER must be 'deepgram' or '60db', got: {speak_provider!r}"
             )
+        trusted_peers_str = os.getenv("SIP_TRUSTED_PEERS", "")
+        trusted_peers_list = [ip.strip() for ip in trusted_peers_str.split(",")] if trusted_peers_str else []
+
+        self.sip = SIPConfig(
+            domain=os.getenv("SIP_DOMAIN", "localhost"),
+            transport_type=os.getenv("SIP_TRANSPORT_TYPE", "udp"),
+            port=int(os.getenv("SIP_PORT", "5060")),
+            local_ip=os.getenv("SIP_LOCAL_IP", ""),
+            trusted_peers=trusted_peers_list,
+            register_enabled=os.getenv("SIP_REGISTER_ENABLED", "false").lower() == "true",
+            registrar=os.getenv("SIP_REGISTRAR", ""),
+            registrar_ip=os.getenv("SIP_REGISTRAR_IP", ""),
+            user=os.getenv("SIP_USER", ""),
+            auth_id=os.getenv("SIP_AUTH_ID", ""),
+            password=os.getenv("SIP_PASSWORD", ""),
+        )
+
+        self.system = SystemConfig(
+            log_level=os.getenv("LOG_LEVEL", "INFO"),
+            log_format=os.getenv("LOG_FORMAT", "json"),
+            health_check_interval_sec=int(os.getenv("HEALTH_CHECK_INTERVAL_SEC", "30")),
+            reconnect_delay_sec=int(os.getenv("RECONNECT_DELAY_SEC", "5")),
+            max_reconnect_attempts=int(os.getenv("MAX_RECONNECT_ATTEMPTS", "3")),
+            ai_connection_timeout_sec=int(os.getenv("AI_CONNECTION_TIMEOUT_SEC", "10")),
+            max_concurrent_calls=int(os.getenv("MAX_CONCURRENT_CALLS", "50")),
+            log_transcripts=os.getenv("LOG_TRANSCRIPTS", "false").lower() == "true",
+        )
 
         self.ai = AIConfig(
             vendor=ai_vendor,  # type: ignore
@@ -203,21 +238,6 @@ class Config:
             grok_ws_endpoint=os.getenv("GROK_WS_ENDPOINT", "wss://api.x.ai/v1/realtime"),
             grok_model=os.getenv("GROK_MODEL", "grok-voice-think-fast-1.0"),
             grok_voice=os.getenv("GROK_VOICE", "eve"),
-        )
-
-        self.sip = SIPConfig(
-            domain=os.getenv("SIP_DOMAIN", "localhost"),
-            transport_type=os.getenv("SIP_TRANSPORT_TYPE", "udp"),  # type: ignore
-            port=int(os.getenv("SIP_PORT", "5060")),
-        )
-
-        self.system = SystemConfig(
-            log_level=os.getenv("LOG_LEVEL", "INFO"),
-            log_format=os.getenv("LOG_FORMAT", "json"),  # type: ignore
-            health_check_interval_sec=int(os.getenv("HEALTH_CHECK_INTERVAL_SEC", "30")),
-            reconnect_delay_sec=int(os.getenv("RECONNECT_DELAY_SEC", "5")),
-            max_reconnect_attempts=int(os.getenv("MAX_RECONNECT_ATTEMPTS", "3")),
-            ai_connection_timeout_sec=int(os.getenv("AI_CONNECTION_TIMEOUT_SEC", "10")),
         )
 
     @classmethod

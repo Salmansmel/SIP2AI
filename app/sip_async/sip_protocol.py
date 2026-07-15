@@ -21,6 +21,11 @@ class SIPMethod(Enum):
     ACK = "ACK"
     BYE = "BYE"
     CANCEL = "CANCEL"
+    REGISTER = "REGISTER"
+    REFER = "REFER"       # Add this
+    NOTIFY = "NOTIFY"     # Add this
+    OPTIONS = "OPTIONS"   # Add this
+      # <-- Add this line here
 
 
 class SIPMessageType(Enum):
@@ -320,8 +325,11 @@ class SIPProtocol(asyncio.DatagramProtocol):
         self.transport = transport  # type: ignore
         self.server.transport = transport  # type: ignore
         logger.info("SIP protocol connection made")
+        asyncio.create_task(self.server.register_extension())
+
 
     def datagram_received(self, data: bytes, addr: tuple) -> None:
+      
         """Called when SIP message is received.
 
         Args:

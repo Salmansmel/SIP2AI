@@ -255,48 +255,27 @@ async def run_real_mode() -> None:
     logger.info("Starting SIP-to-AI Bridge (Pure Asyncio)")
 
     async def on_incoming_call(call: AsyncCall) -> None:
-        """Handle incoming call - setup AudioAdapter and AI session.
-
-        Args:
-            call: AsyncCall instance
-        """
-        logger.info(
-            "Incoming call - setting up resources",
-            call_id=call.call_id
-        )
+        """Handle incoming call - setup AudioAdapter and AI session."""
+        logger.info("Incoming call - setting up resources", call_id=call.call_id)
 
         try:
-            # Create AudioAdapter for this call
             audio_adapter = AudioAdapter(
                 uplink_capacity=config.audio.uplink_buf_frames,
                 downlink_capacity=config.audio.downlink_buf_frames
             )
-
-            # Create AI client for this call
             ai_client = create_ai_client()
-
-            # Create CallSession
+            
             call_session = CallSession(
                 audio_adapter=audio_adapter,
-                ai_client=ai_client
+                ai_client=ai_client,
+                sip_call=call
             )
-
-            # Setup call with these components
+            
             await call.setup(audio_adapter, call_session)
-
-            logger.info(
-                "Call resources created",
-                call_id=call.call_id,
-                ai_vendor=config.ai.vendor
-            )
+            logger.info("Call resources created", call_id=call.call_id, ai_vendor=config.ai.vendor)
 
         except Exception as e:
-            logger.error(
-                "Failed to setup call resources",
-                call_id=call.call_id,
-                error=str(e),
-                exc_info=True
-            )
+            logger.error("Failed to setup call resources", call_id=call.call_id, error=str(e), exc_info=True)
             raise
 
     # Create and run SIP server
@@ -317,10 +296,22 @@ async def run_real_mode() -> None:
         await sip_server.run()
 
     except KeyboardInterrupt:
-        logger.info("Shutting down...")
+        logger.info("KeyboardInterrupt received, initiating graceful shutdown...")
+    except asyncio.CancelledError:
+        logger.info("Tasks cancelled, initiating graceful shutdown...")
     finally:
+        logger.info("Stopping SIP server and disconnecting active calls...")
         await sip_server.stop()
-
+        
+        # إنهاء كافة المهام المعلقة في الخلفية (RTP Sockets, Call Sessions) لضمان عدم تعليق المنافذ
+        tasks = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
+        if tasks:
+            logger.info(f"Awaiting {len(tasks)} background tasks to finish cleanup...")
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            
+        logger.info("All resources freed successfully.")
 
 async def main() -> None:
     """Main application entry point - starts SIP endpoint with AI bridge."""
@@ -332,6 +323,11 @@ async def main() -> None:
         ai_vendor=config.ai.vendor
     )
 
+    # تمت إزالة signal_handler الذي كان يحتوي على sys.exit(0)
+    # بايثون سيطلق KeyboardInterrupt افتراضياً عند الضغط على Ctrl+C
+    # وسيتم التقاطه وتنفيذ الإغلاق الرشيق في دالة run_real_mode()
+
+    await run_real_mode()
     # Setup signal handlers
     def signal_handler(sig: int, frame: any) -> None:
         logger.info(f"Received signal {sig}, shutting down...")

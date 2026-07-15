@@ -175,6 +175,7 @@ class RTPProtocol(asyncio.DatagramProtocol):
         self.session = session
         self.transport: Optional[asyncio.DatagramTransport] = None
         self._logged_first_packet = False
+        self._logged_rejected_source = False
 
     def connection_made(self, transport: asyncio.BaseTransport) -> None:
         """Called when UDP socket is ready."""
@@ -183,12 +184,25 @@ class RTPProtocol(asyncio.DatagramProtocol):
         logger.debug("RTP protocol connection made")
 
     def datagram_received(self, data: bytes, addr: tuple) -> None:
-        """Called when RTP packet is received (event-driven, no explicit timing needed).
+        """Called when RTP packet is received (event-driven)."""
+        
+        # 🛡️ RTP Source Validation — anchored to the address negotiated in the SDP,
+        # NOT to whoever sends the first packet (that would let an attacker who sprays
+        # the port first hijack the stream). Port is not checked: symmetric RTP/NAT
+        # legitimately rewrites it.
+        expected = self.session.remote_addr[0] if self.session.remote_addr else None
+        if expected and addr[0] != expected:
+            if not self._logged_rejected_source:
+                self._logged_rejected_source = True
+                logger.warning(
+                    "Dropping RTP from unexpected source (possible audio injection)",
+                    expected_ip=expected,
+                    received_from=addr,
+                )
+            return
 
-        Args:
-            data: Raw packet bytes
-            addr: Source address
-        """
+
+        # --- من هنا يبدأ معالجة الصوت الطبيعية ---
         try:
             # Parse RTP packet
             rtp = RTPPacket(data)
@@ -196,8 +210,7 @@ class RTPProtocol(asyncio.DatagramProtocol):
             # Decode G.711 to PCM16
             pcm = self.session.codec.decode_pcmu(rtp.payload)
 
-            # Make the inbound caller-audio path visible on first packet (issue #6:
-            # "caller audio is not logged"). Confirms RTP is actually arriving.
+            # Make the inbound caller-audio path visible on first packet
             if not self._logged_first_packet:
                 self._logged_first_packet = True
                 logger.info(
@@ -221,7 +234,6 @@ class RTPProtocol(asyncio.DatagramProtocol):
 
         except Exception as e:
             logger.error("RTP packet parse error", error=str(e))
-
     def error_received(self, exc: Exception) -> None:
         """Called when socket error occurs."""
         logger.error("RTP protocol error", error=str(exc))

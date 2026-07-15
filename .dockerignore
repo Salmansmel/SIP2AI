@@ -1,0 +1,18 @@
+# Security: Never copy environment variables to the image
+.env
+
+# Git history
+.git
+.gitignore
+
+# Python cache and virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+
+# Logs and local databases
+logs/
+*.log
